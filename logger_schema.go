@@ -233,11 +233,6 @@ func (s *LogSchema) ReplaceAttr(groups []string, a slog.Attr) slog.Attr {
 		}
 
 		if s.SourceFile == "" {
-			for i := range sourceIgnoreContains {
-				if strings.Contains(source.File, sourceIgnoreContains[i]) {
-					return slog.Attr{}
-				}
-			}
 			return a
 		}
 

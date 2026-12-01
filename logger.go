@@ -23,11 +23,6 @@ import (
 	"github.com/lrstanley/x/sync/pool"
 )
 
-var sourceIgnoreContains = [...]string{
-	"/go-chi/",
-	"/lrstanley/chix/",
-}
-
 type contextKeyLogAttrs struct{}
 
 // AppendLogAttrs appends the given attributes to the log entry in the context. Use
@@ -60,7 +55,11 @@ func SetLogError(ctx context.Context, rerr *ResolvedError) {
 //
 // TODO: make this always include the request ID.
 func Log(ctx context.Context, lvl slog.Level, msg string, attrs ...slog.Attr) {
-	GetConfig(ctx).GetLogger().LogAttrs(ctx, lvl, msg, append(GetLogAttrs(ctx), attrs...)...) //nolint:sloglint
+	logger := GetConfig(ctx).GetLogger()
+	if !logger.Enabled(ctx, lvl) {
+		return // Skip the stack walk and attr copy.
+	}
+	logAttrsAt(ctx, logger, callerPC(), lvl, msg, append(GetLogAttrs(ctx), attrs...)...)
 }
 
 // LogDebug logs a message at the debug level, with the given attributes. This includes
@@ -320,25 +319,31 @@ func (e *logEntry) Reset() {
 	e.attrs = e.attrs[0:0]
 }
 
-// panicStackFrames walks the stack from [runtime.Callers] starting at callersSkip and
-// returns frame strings for logging, plus the program counter of the first frame outside
-// runtime/panic.go (for [slog.Record] source attribution when logging recovered panics).
-func panicStackFrames(callersSkip int) (stack []string, sourcePC uintptr) {
-	pcBuf := make([]uintptr, 32)
-	n := runtime.Callers(callersSkip, pcBuf)
-	pcBuf = pcBuf[:n]
-	frames := runtime.CallersFrames(pcBuf)
-	for frame, more := frames.Next(); more; frame, more = frames.Next() {
-		if frame.File == "" {
-			continue
-		}
-		if strings.Contains(frame.File, "runtime/panic.go") {
+// panicStackFrames returns the stack of the panicking goroutine as "file:line"
+// strings, starting at the frame that panicked, plus the program counter of that
+// frame (for [slog.Record] source attribution). Frames belonging to the deferred
+// recovery and the runtime's panic machinery (gopanic, sigpanic, panicmem, etc)
+// are omitted. It must be called from a deferred function while panicking.
+func panicStackFrames() (stack []string, sourcePC uintptr) {
+	pcs := make([]uintptr, 64)
+	pcs = pcs[:runtime.Callers(1, pcs)]
+
+	var panicking bool
+	for _, pc := range pcs {
+		frame, _ := runtime.CallersFrames([]uintptr{pc}).Next()
+		if !panicking {
+			panicking = frame.Function == "runtime.gopanic"
 			continue
 		}
 		if sourcePC == 0 {
-			sourcePC = frame.PC
+			if strings.HasPrefix(frame.Function, "runtime.") {
+				continue
+			}
+			sourcePC = pc
 		}
-		stack = append(stack, fmt.Sprintf("%s:%d", frame.File, frame.Line))
+		if frame.File != "" {
+			stack = append(stack, fmt.Sprintf("%s:%d", frame.File, frame.Line))
+		}
 	}
 	return stack, sourcePC
 }
@@ -438,8 +443,7 @@ func UseStructuredLogger(config *LogConfig) func(http.Handler) http.Handler { //
 					entry.append(slog.String(config.Schema.ErrorMessage, fmt.Sprintf("panic: %v", rec)))
 
 					if rec != http.ErrAbortHandler { //nolint:errorlint
-						// Skip 3 frames: [runtime.Callers], this defer, runtime/panic.go.
-						stackValues, pc := panicStackFrames(3)
+						stackValues, pc := panicStackFrames()
 						panicSourcePC = pc
 						entry.append(slog.Any(config.Schema.ErrorStackTrace, stackValues))
 					}
@@ -509,16 +513,10 @@ func UseStructuredLogger(config *LogConfig) func(http.Handler) http.Handler { //
 					entry.append(logging.GroupAttrsRecursive(entry.attrs)...)
 				}
 
+				// Request entries don't originate from a user call site, so they have no
+				// source, unless the handler panicked, in which case the panic site is used.
 				msg := r.Method + " " + r.URL.String() + " => " + strconv.Itoa(statusCode) + " (" + duration.String() + ")"
-				if panicSourcePC != 0 {
-					// Use the panic site's PC so AddSource attributes the log to the handler that
-					// panicked, not this middleware's LogAttrs call site (see [slog.Logger.logAttrs]).
-					lr := slog.NewRecord(time.Now(), level, msg, panicSourcePC)
-					lr.AddAttrs(entry.attrs...)
-					_ = logger.Handler().Handle(ctx, lr) //nolint:sloglint
-				} else {
-					logger.LogAttrs(ctx, level, msg, entry.attrs...) //nolint:sloglint
-				}
+				logAttrsAt(ctx, logger, panicSourcePC, level, msg, entry.attrs...)
 			}()
 
 			next.ServeHTTP(ww, r.WithContext(ctx))
@@ -566,7 +564,7 @@ func logLongLivedStart(
 		attrs = logging.GroupAttrsRecursive(attrs)
 	}
 
-	logger.LogAttrs(ctx, level, r.Method+" "+r.URL.Path+" => received", attrs...) //nolint:sloglint
+	logAttrsAt(ctx, logger, 0, level, r.Method+" "+r.URL.Path+" => received", attrs...) // No user call site.
 }
 
 func (c *LogConfig) requestLogAttrs(r *http.Request) []slog.Attr {

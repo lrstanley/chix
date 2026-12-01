@@ -29,9 +29,10 @@ func Run(
 	srv *http.Server,
 	jobs ...scheduler.Job,
 ) error {
+	pc := callerPC()
 	return scheduler.Run(pctx, append(
 		[]scheduler.Job{scheduler.JobFunc(func(ctx context.Context) error {
-			return NewServer(ctx, logger, srv, "", "")
+			return newServer(ctx, logger, srv, "", "", pc)
 		})},
 		jobs...,
 	)...)
@@ -52,9 +53,10 @@ func RunTLS(
 	certFile, keyFile string,
 	jobs ...scheduler.Job,
 ) error {
+	pc := callerPC()
 	return scheduler.Run(pctx, append(
 		[]scheduler.Job{scheduler.JobFunc(func(ctx context.Context) error {
-			return NewServer(ctx, logger, srv, certFile, keyFile)
+			return newServer(ctx, logger, srv, certFile, keyFile, pc)
 		})},
 		jobs...,
 	)...)
@@ -73,7 +75,7 @@ func NewServerWithoutDefaults(
 	if srv == nil {
 		panic("srv is nil")
 	}
-	return withGracefulShutdown(ctx, logger, srv, certFile, keyFile)
+	return withGracefulShutdown(ctx, logger, srv, certFile, keyFile, callerPC())
 }
 
 // NewServer runs the HTTP server (with sane/safe defaults set), including with
@@ -86,6 +88,16 @@ func NewServer(
 	logger *slog.Logger,
 	srv *http.Server,
 	certFile, keyFile string,
+) error {
+	return newServer(ctx, logger, srv, certFile, keyFile, callerPC())
+}
+
+func newServer(
+	ctx context.Context,
+	logger *slog.Logger,
+	srv *http.Server,
+	certFile, keyFile string,
+	pc uintptr,
 ) error {
 	if srv == nil {
 		panic("srv is nil")
@@ -117,7 +129,7 @@ func NewServer(
 		}
 	}
 
-	return NewServerWithoutDefaults(ctx, logger, srv, certFile, keyFile)
+	return withGracefulShutdown(ctx, logger, srv, certFile, keyFile, pc)
 }
 
 func withGracefulShutdown(
@@ -125,12 +137,15 @@ func withGracefulShutdown(
 	logger *slog.Logger,
 	srv *http.Server,
 	certFile, keyFile string,
+	pc uintptr,
 ) error {
 	errc := make(chan error)
 	go func() {
 		if certFile != "" && keyFile != "" {
-			logger.LogAttrs(
+			logAttrsAt(
 				ctx,
+				logger,
+				pc,
 				slog.LevelInfo,
 				"starting tls http server",
 				slog.String("cert_file", certFile),
@@ -139,8 +154,10 @@ func withGracefulShutdown(
 			)
 			errc <- srv.ListenAndServeTLS(certFile, keyFile)
 		} else {
-			logger.LogAttrs(
+			logAttrsAt(
 				ctx,
+				logger,
+				pc,
 				slog.LevelInfo,
 				"starting http server",
 				slog.String("addr", srv.Addr),
@@ -158,8 +175,10 @@ func withGracefulShutdown(
 
 	select {
 	case <-ctx.Done():
-		logger.LogAttrs(
+		logAttrsAt(
 			ctx,
+			logger,
+			pc,
 			slog.LevelInfo,
 			"context cancelled, gracefully stopping http server",
 			slog.String("addr", srv.Addr),
